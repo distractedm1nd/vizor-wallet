@@ -9,10 +9,14 @@
 
 use std::collections::BTreeMap;
 
-use zcash_client_backend::data_api::wallet::TargetHeight;
+use zcash_client_backend::data_api::wallet::{PendingUntrustedExposure, TargetHeight};
 use zcash_client_sqlite::{error::SqliteClientError, AccountUuid, ExtensionTransaction};
 use zcash_primitives::transaction::fees::zip317;
-use zcash_protocol::{consensus::BlockHeight, PoolType, ShieldedPool};
+use zcash_protocol::{
+    consensus::BlockHeight,
+    value::{Zatoshis, MAX_MONEY},
+    PoolType, ShieldedPool,
+};
 use zip32::Scope;
 
 use super::{PendingSpendable, WalletBalance};
@@ -98,13 +102,14 @@ pub(super) fn for_balance(
     account: AccountUuid,
     target_height: u32,
     balance: &WalletBalance,
+    exposure: &PendingUntrustedExposure,
 ) -> Result<Vec<PendingSpendable>, SqliteClientError> {
     let shielded_pending =
         balance.sapling_pending + balance.orchard_pending + balance.ironwood_pending;
     if shielded_pending == 0 {
         return Ok(Vec::new());
     }
-    let entries = read(ext, account, target_height)?;
+    let entries = read(ext, account, target_height, exposure)?;
     let total: u64 = entries.iter().map(|entry| entry.value).sum();
     if total > shielded_pending {
         log::warn!(
@@ -123,6 +128,7 @@ pub(super) fn read(
     ext: &ExtensionTransaction<'_>,
     account: AccountUuid,
     target_height: u32,
+    exposure: &PendingUntrustedExposure,
 ) -> Result<Vec<PendingSpendable>, SqliteClientError> {
     let policy = crate::wallet::confirmations_policy();
     // A note mined at or below this has every confirmation it can need.
@@ -175,7 +181,7 @@ pub(super) fn read(
                 Err(rusqlite::Error::QueryReturnedNoRows) => break,
                 Err(error) => return Err(error.into()),
             };
-            let blocks = note.blocks_until_spendable(target_height);
+            let blocks = note.blocks_until_spendable(target_height, exposure);
             if blocks == 0 {
                 continue;
             }
@@ -214,9 +220,15 @@ struct WaitingNote {
 impl WaitingNote {
     /// Blocks after the tip before this note can be spent: the later of the
     /// confirmation policy and the anchor reaching its block.
-    fn blocks_until_spendable(&self, target_height: u32) -> u32 {
+    fn blocks_until_spendable(
+        &self,
+        target_height: u32,
+        exposure: &PendingUntrustedExposure,
+    ) -> u32 {
         let policy = crate::wallet::confirmations_policy();
-        let by_policy = policy.confirmations_until_spendable(
+        let output_value =
+            Zatoshis::from_u64(self.value).unwrap_or(Zatoshis::const_from_u64(MAX_MONEY));
+        let by_policy = policy.confirmations_until_spendable_with_exposure(
             TargetHeight::from(target_height),
             PoolType::Shielded(self.pool),
             match self.scope {
@@ -228,6 +240,8 @@ impl WaitingNote {
             self.tx_trusted,
             self.max_shielding_input_height.map(BlockHeight::from_u32),
             self.shielding_inputs_trusted,
+            exposure,
+            output_value,
         );
         by_policy.max(blocks_until_anchored(
             self.mined_height,
@@ -296,10 +310,13 @@ mod tests {
         st.wallet_mut()
             .db_mut()
             .transactionally_with_extension(|db, ext| {
+                let policy = crate::wallet::confirmations_policy();
                 let summary = db
-                    .get_wallet_summary(crate::wallet::confirmations_policy())?
+                    .get_wallet_summary(policy)?
                     .expect("a scanned wallet has a summary");
                 let target = u32::from(summary.chain_tip_height()) + 1;
+                let exposure =
+                    db.pending_untrusted_exposure(account, TargetHeight::from(target), policy)?;
                 let balance = &summary.account_balances()[&account];
                 let pools = [
                     balance.sapling_balance(),
@@ -314,7 +331,11 @@ mod tests {
                             + u64::from(p.value_pending_spendability())
                     })
                     .sum();
-                Ok::<_, SqliteClientError>((read(ext, account, target)?, spendable, pending))
+                Ok::<_, SqliteClientError>((
+                    read(ext, account, target, &exposure)?,
+                    spendable,
+                    pending,
+                ))
             })
             .unwrap()
     }
@@ -324,7 +345,7 @@ mod tests {
         st.scan_cached_blocks(height, 1);
     }
 
-    /// Receives `VALUE` at `address_type` and follows it block by block: at
+    /// Receives `value` at `address_type` and follows it block by block: at
     /// every depth the entries account for all pending value, and the funds
     /// turn spendable exactly when the entry's block count runs out.
     ///
@@ -334,12 +355,13 @@ mod tests {
     fn follows_the_summary(
         address_type: AddressType,
         is_change: bool,
+        value: u64,
         blocks_at_first_confirmation: u32,
     ) {
         let mut st = wallet();
         let fvk = OrchardPoolTester::test_account_fvk(&st);
         let (height, _, _) =
-            st.generate_next_block(&IronwoodFvk(fvk.clone()), address_type, zat(VALUE));
+            st.generate_next_block(&IronwoodFvk(fvk.clone()), address_type, zat(value));
         st.scan_cached_blocks(height, 1);
         if is_change {
             st.wallet()
@@ -359,12 +381,12 @@ mod tests {
             );
             if expected == 0 {
                 assert!(entries.is_empty(), "nothing waits once spendable");
-                assert_eq!(spendable, VALUE, "spendable when the count runs out");
+                assert_eq!(spendable, value, "spendable when the count runs out");
                 break;
             }
             assert_eq!(spendable, 0, "not spendable while an entry waits");
             assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].value, VALUE);
+            assert_eq!(entries[0].value, value);
             assert_eq!(entries[0].blocks_until_spendable, expected);
             assert_eq!(entries[0].confirmations, confirmations);
             assert_eq!(entries[0].is_change, is_change);
@@ -375,18 +397,79 @@ mod tests {
     }
 
     #[test]
-    fn a_receipt_waits_for_its_sixth_confirmation() {
-        follows_the_summary(AddressType::DefaultExternal, false, 5);
+    fn a_small_receipt_waits_for_its_second_confirmation() {
+        follows_the_summary(AddressType::DefaultExternal, false, VALUE, 1);
     }
 
     #[test]
-    fn change_waits_for_its_third_confirmation() {
-        follows_the_summary(AddressType::Internal, true, 2);
+    fn a_medium_receipt_waits_for_its_fourth_confirmation() {
+        follows_the_summary(
+            AddressType::DefaultExternal,
+            false,
+            1_000_000_000, // 10 ZEC
+            3,
+        );
+    }
+
+    #[test]
+    fn a_large_receipt_waits_for_its_sixth_confirmation() {
+        follows_the_summary(
+            AddressType::DefaultExternal,
+            false,
+            100_000_000_000, // 1000 ZEC
+            5,
+        );
+    }
+
+    #[test]
+    fn change_waits_for_its_second_confirmation() {
+        follows_the_summary(AddressType::Internal, true, VALUE, 1);
     }
 
     #[test]
     fn internal_funds_that_are_not_change_wait_as_long() {
-        follows_the_summary(AddressType::Internal, false, 2);
+        follows_the_summary(AddressType::Internal, false, VALUE, 1);
+    }
+
+    #[test]
+    fn cumulative_pending_receipts_escalate_tier_across_transactions() {
+        let mut st = wallet();
+        let fvk = OrchardPoolTester::test_account_fvk(&st);
+        let six_zec = 600_000_000u64;
+
+        // First 6 ZEC receipt clears at 2 confirmations; second 6 ZEC receipt in the next block
+        // brings cumulative pending exposure to 12 ZEC and waits for 4 confirmations.
+        let (h1, _, _) = st.generate_next_block(
+            &IronwoodFvk(fvk.clone()),
+            AddressType::DefaultExternal,
+            zat(six_zec),
+        );
+        st.scan_cached_blocks(h1, 1);
+        let (h2, _, _) = st.generate_next_block(
+            &IronwoodFvk(fvk.clone()),
+            AddressType::DefaultExternal,
+            zat(six_zec),
+        );
+        st.scan_cached_blocks(h2, 1);
+
+        for conf2 in 1..=4u32 {
+            if conf2 > 1 {
+                mine_empty(&mut st);
+            }
+            let (entries, spendable, pending) = snapshot(&mut st);
+            let total: u64 = entries.iter().map(|entry| entry.value).sum();
+            assert_eq!(total, pending);
+            if conf2 < 4 {
+                assert_eq!(spendable, six_zec);
+                assert_eq!(pending, six_zec);
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].blocks_until_spendable, 4 - conf2);
+            } else {
+                assert_eq!(spendable, six_zec * 2);
+                assert_eq!(pending, 0);
+                assert!(entries.is_empty());
+            }
+        }
     }
 
     /// A wallet holding one receipt of `VALUE` at its first confirmation.
@@ -462,8 +545,13 @@ mod tests {
             balance.ironwood_pending = pending;
             st.wallet_mut()
                 .db_mut()
-                .transactionally_with_extension(|_, ext| {
-                    for_balance(ext, account, target, &balance)
+                .transactionally_with_extension(|db, ext| {
+                    let exposure = db.pending_untrusted_exposure(
+                        account,
+                        TargetHeight::from(target),
+                        crate::wallet::confirmations_policy(),
+                    )?;
+                    for_balance(ext, account, target, &balance, &exposure)
                 })
                 .unwrap()
         };
@@ -495,7 +583,9 @@ mod tests {
         assert_eq!(pending, VALUE);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].value, VALUE);
-        assert_eq!(entries[0].blocks_until_spendable, 6);
+        // `VALUE` (1.3 ZEC) is under 10 ZEC, so once mined in the next block it
+        // needs 2 confirmations total.
+        assert_eq!(entries[0].blocks_until_spendable, 2);
         assert_eq!(entries[0].confirmations, 0);
 
         // Still pending, but too long unmined to promise the next block.
@@ -514,22 +604,23 @@ mod tests {
     fn every_waiting_note_is_read_once() {
         let mut st = wallet();
         let fvk = OrchardPoolTester::test_account_fvk(&st);
+        let large_value = 100_000_000_000u64; // 1000 ZEC => 6 confirmations
         for _ in 0..3 {
             let (height, _, _) = st.generate_next_block(
                 &IronwoodFvk(fvk.clone()),
                 AddressType::DefaultExternal,
-                zat(VALUE),
+                zat(large_value),
             );
             st.scan_cached_blocks(height, 1);
         }
 
         let (entries, _, pending) = snapshot(&mut st);
-        assert_eq!(pending, 3 * VALUE);
+        assert_eq!(pending, 3 * large_value);
         assert_eq!(entries.len(), 3);
         let mut blocks: Vec<u32> = entries.iter().map(|e| e.blocks_until_spendable).collect();
         blocks.sort_unstable();
         assert_eq!(blocks, [3, 4, 5]);
-        assert!(entries.iter().all(|entry| entry.value == VALUE));
+        assert!(entries.iter().all(|entry| entry.value == large_value));
     }
 
     #[test]
